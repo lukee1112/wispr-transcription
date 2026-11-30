@@ -2,14 +2,16 @@
 import io
 import re
 import logging
-import threading
 import time
 import wave
 
 import numpy as np
-from openai import OpenAI
+from openai import OpenAI, Timeout
 
-from config import OPENAI_API_KEY, WHISPER_LANGUAGE, SAMPLE_RATE, FILLER_WORDS, CONTEXT_FILLERS
+from config import (
+    OPENAI_API_KEY, WHISPER_LANGUAGE, API_TIMEOUT_SECONDS,
+    SAMPLE_RATE, FILLER_WORDS, CONTEXT_FILLERS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,13 +21,15 @@ _FILLER_PATTERNS = [
     for f in FILLER_WORDS
 ]
 
+# These are only fillers when set off by commas. Without one they're usually real words:
+# "that's what it looks like", "Like I said", "You know the answer".
 _CONTEXT_PATTERNS = []
 for _f in CONTEXT_FILLERS:
     _e = re.escape(_f)
     _CONTEXT_PATTERNS.append((
         re.compile(r',\s*\b' + _e + r'\b\s*,', re.IGNORECASE),
-        re.compile(r'(?:^|(?<=\.\s))' + _e + r',?\s*', re.IGNORECASE),
-        re.compile(r',?\s*\b' + _e + r'\b\s*(?=[.!?])', re.IGNORECASE),
+        re.compile(r'(?:^|(?<=[.!?]\s))' + _e + r',\s*(\w)', re.IGNORECASE),
+        re.compile(r',\s*' + _e + r'\s*(?=[.!?])', re.IGNORECASE),
     ))
 
 _RE_MULTI_SPACE = re.compile(r'\s{2,}')
@@ -37,26 +41,19 @@ _RE_TRAILING_COMMA = re.compile(r',\s*$')
 
 class Transcriber:
     def __init__(self):
-        self._lock = threading.Lock()
         self._client = None
 
     def load_model(self):
-        """Validate OpenAI API key and initialize client."""
-        if not OPENAI_API_KEY:
-            raise RuntimeError(
-                "OPENAI_API_KEY not set. Export it in your environment or "
-                "add it to a .env file."
-            )
-        self._client = OpenAI(api_key=OPENAI_API_KEY)
-        # Quick validation — list models would work but is slow.
-        # We'll find out on first transcription if the key is bad.
+        """Create the OpenAI client."""
+        # The default timeout is 10 minutes per attempt, which looks like a hang
+        self._client = OpenAI(
+            api_key=OPENAI_API_KEY,
+            timeout=Timeout(API_TIMEOUT_SECONDS, connect=5),
+        )
         logger.info("OpenAI Whisper API client ready")
 
     def transcribe(self, audio: np.ndarray) -> str:
-        """Transcribe audio numpy array to cleaned text via OpenAI API. Thread-safe."""
-        if self._client is None:
-            raise RuntimeError("Client not initialized — call load_model() first")
-
+        """Transcribe audio numpy array to cleaned text via OpenAI API."""
         # Convert float32 numpy array to WAV bytes for the API
         wav_buf = io.BytesIO()
         audio_int16 = np.clip(audio * 32767, -32768, 32767).astype(np.int16)
@@ -68,21 +65,17 @@ class Transcriber:
         wav_buf.seek(0)
         wav_buf.name = "audio.wav"  # OpenAI client needs a filename
 
-        with self._lock:
-            start = time.time()
-            response = self._client.audio.transcriptions.create(
-                model="whisper-1",
-                file=wav_buf,
-                language=WHISPER_LANGUAGE,
-            )
-            elapsed = time.time() - start
+        start = time.monotonic()
+        response = self._client.audio.transcriptions.create(
+            model="whisper-1",
+            file=wav_buf,
+            language=WHISPER_LANGUAGE,
+        )
+        elapsed = time.monotonic() - start
 
         text = response.text.strip()
         preview = (text[:80] + "...") if len(text) > 80 else text
         logger.info(f"Transcribed in {elapsed:.1f}s: '{preview}'")
-
-        if not text:
-            return ""
 
         return self.clean_text(text)
 
@@ -103,7 +96,7 @@ class Transcriber:
         # Remove context-dependent fillers only in filler positions
         for between_commas, at_start, before_end in _CONTEXT_PATTERNS:
             text = between_commas.sub(',', text)
-            text = at_start.sub('', text)
+            text = at_start.sub(lambda m: m.group(1).upper(), text)
             text = before_end.sub('', text)
 
         # Clean up whitespace and punctuation artifacts

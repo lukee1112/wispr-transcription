@@ -1,99 +1,82 @@
 # Wispr Transcription
 
-Local voice dictation tool for WSL2 / Ubuntu. Hold a hotkey to record, release to transcribe and paste.
+Voice dictation for WSL2. Hold a hotkey to record, then release it to transcribe your
+speech and paste the text into whichever window has focus. Recordings are transcribed by
+the OpenAI API, so you need an API key.
 
 ## Quick Start
 
 ```bash
-./install.sh   # One-time setup (installs deps, downloads model)
-./start.sh     # Start the daemon
-./stop.sh      # Stop the daemon
+./install.sh                              # One-time setup
+echo 'OPENAI_API_KEY=sk-...' > .env       # Your key from platform.openai.com/api-keys
+./start.sh                                # Start (or restart) Wispr
 ```
+
+| Command | What it does |
+|---|---|
+| `./start.sh` | Starts Wispr, or restarts it if it's running. Rebuilds the keyboard hook if needed, then reports whether Wispr is ready |
+| `./stop.sh` | Stops Wispr |
+| `./smoke_test.sh` | Checks everything Wispr needs |
+| `./autostart.sh on` or `off` | Chooses whether Wispr starts when you sign in to Windows (`install.sh` turns it on) |
 
 ## Usage
 
-1. Start the daemon with `./start.sh`
-2. Focus any window (browser, VS Code, terminal, etc.)
-3. **Hold Right Alt** to start recording — a red "REC" indicator appears
-4. **Release Right Alt** to stop and transcribe
-5. The transcribed text is pasted into the focused window and stays on your clipboard
+1. Click into any text box.
+2. **Hold Right Alt** and speak. A red **REC** sign shows at the top right of your main screen.
+3. **Release Right Alt**. The text is pasted, and stays on your clipboard.
 
-Works in **all windows** — Windows apps (Chrome, Gmail, Slack) and WSL apps alike.
+You can start another dictation while the last one is still being transcribed. They're
+pasted in the order you spoke them.
 
-## Changing the Hotkey
-
-Edit `config.py` and change the `HOTKEY` line:
-
-```python
-HOTKEY = "Alt_R"        # Right Alt (default)
-HOTKEY = "Alt_L"        # Left Alt
-HOTKEY = "Control_R"    # Right Control
-HOTKEY = "Scroll_Lock"  # Scroll Lock
-HOTKEY = "F12"          # F12
-```
-
-Then restart: `./stop.sh && ./start.sh`
+Problems such as "Microphone unavailable" or "No speech detected" appear briefly where
+the REC sign does. While Wispr is running, Right Alt only works for dictation.
 
 ## Configuration
 
-All settings are in `config.py`:
+Settings are in `config.py`. Run `./start.sh` after changing them.
 
 | Setting | Default | Description |
 |---|---|---|
-| `HOTKEY` | `"Alt_R"` | Hold to record |
-| `WHISPER_MODEL` | `"medium"` | Model size: tiny, base, small, medium, large |
+| `HOTKEY` | `"Alt_R"` | Key to hold. `config.py` lists the options |
+| `WHISPER_LANGUAGE` | `"en"` | Language you speak |
+| `API_TIMEOUT_SECONDS` | `60` | How long to wait for OpenAI, per attempt (up to 3 attempts) |
 | `MIN_RECORDING_SECONDS` | `0.5` | Ignore recordings shorter than this |
-| `MAX_RECORDING_SECONDS` | `300` | Truncate recordings longer than this |
-
-## Logs
-
-```bash
-tail -f ~/.local/share/wispr-transcription/wispr.log
-```
-
-Log files rotate automatically at 5 MB (3 backups kept).
+| `MAX_RECORDING_SECONDS` | `300` | Close the mic after this long. What you've said is transcribed when you release the key |
 
 ## Troubleshooting
 
-**No audio / microphone not found**
-- Check `PULSE_SERVER` is set: `echo $PULSE_SERVER`
-- Should be `unix:/mnt/wslg/PulseServer` on WSL2
-- Install ALSA PulseAudio plugin: `sudo apt install libasound2-plugins`
+**If anything seems stuck, run `./start.sh`.** It always does a clean restart. For other
+problems, `./smoke_test.sh` checks each part and suggests fixes.
 
-**Hotkey not working**
-- Check logs for "keyboard hook" messages
-- Verify PowerShell works: `powershell.exe -Command "echo test"`
-- Try a different hotkey (see above)
-
-**Transcription is slow**
-- CPU mode with the medium model takes 10-30s depending on recording length
-- Switch to `"small"` or `"base"` model in `config.py` for faster results
-- If you have an NVIDIA GPU, install CUDA drivers for much faster transcription
-
-**Text not pasting**
-- Text is pasted via Ctrl+V using Windows clipboard
-- The text is always on your clipboard as a fallback
+| Log | Contents |
+|---|---|
+| `~/.local/share/wispr-transcription/wispr.log` | Main log. **Includes the text of everything you dictate** |
+| `~/.local/share/wispr-transcription/crash.log` | Crashes and audio hangs since Wispr last started |
+| `%TEMP%\wispr_keyhook.log` (Windows) | Keyboard hook. It records when you use the hotkey and how many keys were pressed, but never which other keys |
+| `%TEMP%\wispr_keyhook.old.log` (Windows) | The keyboard hook's previous run |
 
 ## How It Works
 
-Keyboard capture uses a Windows-side PowerShell script with Win32 `SetWindowsHookEx` — this is the only method that works globally on WSL2/WSLg across all windows (Windows native and WSL GUI apps). Audio recording uses PulseAudio through WSLg. Transcription runs locally via OpenAI Whisper. Text output uses `clip.exe` + PowerShell `SendKeys` for paste.
-
-## Files
+```
+ start.sh
+    └─ run.sh              hidden WSL session, restarts the daemon if it crashes
+         └─ wispr.py  ◄──── TCP, checked every 5s ────►  keyhook.exe (Windows)
+            mic → OpenAI → text                          hotkey, REC sign, paste
+            relaunches a lost keyhook.exe                refreshes its hook every 2s
+```
 
 | File | Purpose |
 |---|---|
-| `wispr.py` | Main daemon (recording, text output) |
-| `keyhook.ps1` | Windows keyboard hook (PowerShell + C#) |
-| `config.py` | All configuration |
-| `transcriber.py` | Whisper model + text cleaning |
-| `indicator.py` | Red "REC" overlay window |
-| `install.sh` | One-time installation |
-| `smoke_test.sh` | Post-install verification |
-| `start.sh` / `stop.sh` | Manual start/stop |
+| `wispr.py` | Daemon: recording, transcription, keeping the hook running |
+| `hook.py` | Launches `keyhook.exe` and talks to it |
+| `keyhook.cs` | Windows side: hotkey, REC sign, messages, clipboard, paste |
+| `transcriber.py` | OpenAI transcription and filler-word removal |
+| `config.py` | Settings |
+| `run.sh` | Keeps the daemon running (launched by `start.sh`) |
+| `interop.sh` | Restores a script's connection to Windows if its terminal has lost it |
+| `build.sh` | Compiles `keyhook.cs` with the compiler built into Windows |
+| `tests/` | Automated tests. They use fakes, so they need no mic, OpenAI key or Windows |
 
-## WSL Notes
+## Requirements
 
-- Requires WSLg (Windows 11) for audio and display support
-- Audio routes through PulseAudio/PipeWire via WSLg
-- Keyboard capture runs on the Windows side (PowerShell + Win32 hook)
-- Text paste uses Windows clipboard + SendKeys (works in all apps)
+Windows 11 and WSL2 with WSLg, which provides the microphone.

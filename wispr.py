@@ -1,531 +1,287 @@
 #!/usr/bin/env python3
-"""Wispr Transcription - Local voice dictation daemon.
+"""Wispr Transcription - voice dictation daemon for WSL2.
 
 Hold a hotkey to record, release to transcribe and paste into the focused window.
-Uses a Windows-side keyboard hook (PowerShell) for key capture on WSL2.
+run.sh keeps this running, and this keeps keyhook.exe running on the Windows side.
+
+  main thread        runs the hook, opens and closes the mic
+       | finished recordings
+       v
+  transcribe thread  OpenAI -> cleaned text -> hook pastes it, in the order spoken
+  heartbeat thread   pings the hook
+
+Stopping just ends the process. That closes the mic and the hook's connection.
 """
+import faulthandler
+import logging
 import os
+import queue
 import sys
-import shutil
-import signal
-import socket
-import subprocess
 import threading
 import time
-import logging
-import atexit
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
-
-from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
 
 from config import (
-    HOTKEY, VK_CODES, SAMPLE_RATE, CHANNELS,
+    HOTKEY, VK_CODES, SAMPLE_RATE,
     MIN_RECORDING_SECONDS, MAX_RECORDING_SECONDS,
     SILENCE_RMS_THRESHOLD,
-    DATA_DIR, LOG_FILE, PID_FILE, INSTALL_DIR,
+    DATA_DIR, LOG_FILE, READY_FILE,
     OPENAI_API_KEY,
 )
+from hook import HookError, HookLink, PING_INTERVAL, run_windows
 from transcriber import Transcriber
 
 logger = logging.getLogger("wispr")
+
+STUCK_SECONDS = 15        # opening or closing the mic normally takes well under 1s
+STABLE_SECONDS = 60       # a hook that lasts this long resets the relaunch delay
+MAX_RELAUNCH_DELAY = 30
+
+
+@contextmanager
+def exit_if_stuck():
+    """Exit if this takes too long, so that run.sh starts a new daemon.
+
+    A hung audio call can't be interrupted. This saves a traceback to stderr (run.sh
+    sends it to crash.log), and works even if the call is holding Python's global lock.
+    Only one can be active at a time, so use it only on the main thread.
+    """
+    faulthandler.dump_traceback_later(STUCK_SECONDS, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+class Recording:
+    """One press of the hotkey: an open mic and the audio captured so far."""
+
+    def __init__(self):
+        self.frames = []
+        self.started = time.monotonic()
+        self._stream = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._stream is not None
+
+    @exit_if_stuck()
+    def open(self):
+        try:
+            self._open_stream()
+        except sd.PortAudioError as e:
+            # The audio server may have restarted, such as after the PC wakes from sleep
+            logger.warning(f"Could not open the mic, reconnecting to audio: {e}")
+            try:
+                sd._terminate()
+            except sd.PortAudioError:
+                pass  # still shut down from an earlier restart that failed
+            sd._initialize()
+            self._open_stream()
+
+    def _open_stream(self):
+        stream = sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+            blocksize=1024, callback=self._on_audio,
+        )
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        self._stream = stream
+
+    def _on_audio(self, indata, frames, time_info, status):
+        if status:
+            logger.warning(f"Audio status: {status}")
+        self.frames.append(indata.copy())
+
+    @exit_if_stuck()
+    def close(self):
+        """Release the mic. Safe to call more than once."""
+        stream, self._stream = self._stream, None
+        if stream:
+            stream.stop()
+            stream.close()
 
 
 class WisprDaemon:
     def __init__(self):
         self.transcriber = Transcriber()
-        self.recording = False
-        self.processing = False
-        self.audio_frames = []
-        self.stream = None
-        self.indicator_proc = None
-        self.lock = threading.Lock()
-        self._hook_lock = threading.Lock()  # serialises writes to _hook_conn
-        self._shutdown = False
-        self._active_thread = None
-        self._hook_proc = None
-        self._hook_conn = None
-        self._server_sock = None
-        self._key_held = False
+        self.hook = HookLink()
+        self._recording = None  # only used on the main thread
+        self._finished = queue.Queue()
 
-    # ── Lifecycle ──────────────────────────────────────────────
+    def notify(self, message: str):
+        """Show a short message on the Windows desktop."""
+        self.hook.send("NOTIFY", message)
 
-    def setup_logging(self):
+    # ── Recording (main thread) ────────────────────────────────
+
+    def _handle_event(self, event: str):
+        if event == "KEY_DOWN":
+            self._start_recording()
+        elif event == "KEY_UP":
+            self._finish_recording()
+        elif event == "PONG":
+            self._check_limit()  # these arrive every few seconds
+        elif event == "PASTE_FAILED":
+            logger.error("Windows could not paste the text (see wispr_keyhook.log)")
+        else:
+            logger.warning(f"Unexpected message from the hook: {event!r}")
+
+    def _start_recording(self):
+        # If there's already a recording, its release was missed. Nobody asked for that
+        # audio to be uploaded and pasted.
+        self._discard_recording()
+        recording = Recording()
+        try:
+            recording.open()
+        except Exception as e:
+            logger.error(f"Could not open the mic: {e}", exc_info=True)
+            self.notify("Microphone unavailable")
+            return
+        self._recording = recording
+        self.hook.send("RECORD_START")
+        logger.info("Recording started")
+
+    def _check_limit(self):
+        """Close the mic at the time limit, in case KEY_UP never arrives.
+
+        The audio isn't transcribed until KEY_UP, because the release may have been
+        missed.
+        """
+        recording = self._recording
+        if (recording and recording.is_open
+                and time.monotonic() - recording.started > MAX_RECORDING_SECONDS):
+            recording.close()
+            self.hook.send("RECORD_STOP")
+            logger.warning(f"Recording hit the {MAX_RECORDING_SECONDS}s limit, mic closed")
+            self.notify("Recording limit reached. Release the key to transcribe.")
+
+    def _finish_recording(self):
+        recording, self._recording = self._recording, None
+        if recording:
+            recording.close()
+            self.hook.send("RECORD_STOP")
+            self._finished.put(recording.frames)
+
+    def _discard_recording(self):
+        recording, self._recording = self._recording, None
+        if recording:
+            recording.close()
+            logger.warning("Discarded a recording that was still in progress")
+
+    # ── Transcription (its own thread) ─────────────────────────
+
+    def _transcribe_finished(self):
+        while True:
+            try:
+                # Not kept in a variable, which would hold the audio until the next one
+                self._transcribe_and_paste(self._finished.get())
+            except Exception as e:
+                logger.error(f"Transcription failed: {e}", exc_info=True)
+                self.notify(f"Transcription failed ({type(e).__name__})")
+
+    def _transcribe_and_paste(self, frames: list):
+        if not frames:
+            logger.warning("No audio captured")
+            self.notify("No audio captured")
+            return
+
+        audio = np.concatenate(frames, axis=0)[:, 0]
+        duration = len(audio) / SAMPLE_RATE
+        logger.info(f"Recording duration: {duration:.1f}s")
+        if duration < MIN_RECORDING_SECONDS:
+            logger.info("Recording too short, ignoring")
+            self.notify("Recording too short")
+            return
+
+        rms = np.sqrt(np.dot(audio, audio) / len(audio))
+        if rms < SILENCE_RMS_THRESHOLD:
+            logger.info(f"Audio too quiet (RMS={rms:.6f}), likely silence")
+            self.notify("No speech detected")
+            return
+
+        text = self.transcriber.transcribe(audio)
+        if not text.strip(". \t\n"):
+            logger.info("No speech detected in transcription output")
+            self.notify("No speech detected")
+            return
+
+        logger.info(f"Output: '{text}'")
+        if self.hook.send("PASTE", text):
+            logger.info("Sent to Windows to paste")
+        else:
+            # The hook is being relaunched. By the time it's back, another window may
+            # have focus, so leave the text on the clipboard instead of pasting it.
+            run_windows("clip.exe", stdin=text.encode("utf-16-le"), timeout=5)
+            logger.warning("Hook not connected, text copied to the clipboard only")
+
+    # ── Keeping things running ─────────────────────────────────
+
+    def _heartbeat(self):
+        while True:
+            time.sleep(PING_INTERVAL)
+            self.hook.send("PING")
+
+    def _run_hook(self):
+        """Keep keyhook.exe connected, relaunching it whenever the link is lost."""
+        delay = 1
+        while True:
+            started = time.monotonic()
+            try:
+                self.hook.connect(VK_CODES[HOTKEY])
+                logger.info("Ready, keyboard hook connected")
+                READY_FILE.touch()  # start.sh waits for this
+                self.notify("Wispr is ready")
+                for event in self.hook.events():
+                    self._handle_event(event)
+                logger.warning("Keyboard hook disconnected")
+            except HookError as e:
+                logger.error(f"Could not start the keyboard hook: {e}")
+
+            READY_FILE.unlink(missing_ok=True)
+            self.hook.close()
+            self._discard_recording()
+            if time.monotonic() - started > STABLE_SECONDS:
+                delay = 1
+            logger.info(f"Relaunching the keyboard hook in {delay}s")
+            time.sleep(delay)
+            delay = min(delay * 2, MAX_RELAUNCH_DELAY)
+
+    def run(self):
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
             handlers=[
-                RotatingFileHandler(
-                    LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3,
-                ),
+                RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3),
                 logging.StreamHandler(sys.stdout),
             ],
         )
-
-    def write_pid(self):
-        PID_FILE.write_text(str(os.getpid()))
-        atexit.register(lambda: PID_FILE.unlink(missing_ok=True))
-
-    # ── Hardware checks ────────────────────────────────────────
-
-    def check_microphone(self) -> bool:
-        try:
-            default_input = sd.query_devices(kind="input")
-            logger.info(f"Using input device: {default_input['name']}")
-            return True
-        except Exception as e:
-            logger.error(f"No microphone found: {e}")
-            self.notify("No microphone found", urgency="critical")
-            return False
-
-    def check_display(self):
-        display_env = os.environ.get("DISPLAY")
-        if not display_env:
-            logger.warning("DISPLAY not set, trying :0")
-            os.environ["DISPLAY"] = ":0"
-
-    # ── Audio feedback ─────────────────────────────────────────
-
-    def _play_sound(self, win_path: str):
-        """Play a Windows WAV file non-blocking via PowerShell SoundPlayer."""
-        try:
-            subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-Command",
-                 f"(New-Object Media.SoundPlayer '{win_path}').PlaySync()"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
-
-    def _beep(self, freq=660, duration=120):
-        """Non-blocking beep via Windows PowerShell. Works regardless of focus."""
-        try:
-            subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-Command",
-                 f"[Console]::Beep({freq},{duration})"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
-
-    def _send_hook_cmd(self, cmd: str):
-        """Send a control command to keyhook.exe over the existing TCP connection."""
-        with self._hook_lock:
-            if self._hook_conn:
-                try:
-                    self._hook_conn.sendall((cmd + "\n").encode())
-                except Exception as e:
-                    logger.warning(f"Hook command {cmd!r} failed: {e}")
-
-    # ── Notifications ──────────────────────────────────────────
-
-    def notify(self, message, urgency="low"):
-        try:
-            subprocess.Popen(
-                [
-                    "notify-send", "Wispr Transcription", message,
-                    "--urgency", urgency,
-                    "--hint=string:x-dunst-stack-tag:wispr",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except FileNotFoundError:
-            logger.warning("notify-send not found")
-
-    # ── Recording indicator ────────────────────────────────────
-
-    def show_indicator(self):
-        try:
-            self.indicator_proc = subprocess.Popen(
-                [sys.executable, str(INSTALL_DIR / "indicator.py")],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception as e:
-            logger.warning(f"Could not show indicator: {e}")
-
-    def hide_indicator(self):
-        if self.indicator_proc:
-            try:
-                self.indicator_proc.terminate()
-                self.indicator_proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                try:
-                    self.indicator_proc.kill()
-                    self.indicator_proc.wait(timeout=1)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-            self.indicator_proc = None
-
-    # ── Audio stream ──────────────────────────────────────────
-
-    def _close_stream(self):
-        if self.stream:
-            try:
-                self.stream.stop()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
-
-    # ── Audio recording ────────────────────────────────────────
-
-    def start_recording(self):
-        with self.lock:
-            if self.recording or self.processing:
-                return
-            self.recording = True
-            self.audio_frames = []
-
-        try:
-            self._play_sound("C:\\Windows\\Media\\Windows Notify.wav")
-            self.notify("Recording...")
-            self.stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="float32",
-                callback=self._audio_callback,
-                blocksize=1024,
-            )
-            self.stream.start()
-            self.show_indicator()
-            self._send_hook_cmd("RECORD_START")
-            logger.info("Recording started")
-        except Exception as e:
-            logger.error(f"Failed to start recording: {e}")
-            self.notify(f"Recording failed: {e}", urgency="critical")
-            with self.lock:
-                self.recording = False
-
-    def _audio_callback(self, indata, frames, time_info, status):
-        if status:
-            logger.warning(f"Audio status: {status}")
-        if self.recording:
-            self.audio_frames.append(indata.copy())
-
-    def stop_recording_and_transcribe(self):
-        with self.lock:
-            if not self.recording:
-                return
-            self.recording = False
-            self.processing = True
-
-        self._close_stream()
-        self.hide_indicator()
-        self._send_hook_cmd("RECORD_STOP")
-
-        try:
-            if not self.audio_frames:
-                logger.warning("No audio frames captured")
-                self.notify("No audio captured")
-                return
-
-            audio = np.concatenate(self.audio_frames, axis=0)[:, 0]
-            self.audio_frames = []
-            duration = len(audio) / SAMPLE_RATE
-            logger.info(f"Recording duration: {duration:.1f}s")
-
-            if duration < MIN_RECORDING_SECONDS:
-                logger.info("Recording too short, ignoring")
-                self.notify("Recording too short")
-                return
-
-            if duration > MAX_RECORDING_SECONDS:
-                logger.warning("Recording exceeds max, truncating")
-                audio = audio[: int(MAX_RECORDING_SECONDS * SAMPLE_RATE)]
-
-            # Check for silence
-            rms = np.sqrt(np.dot(audio, audio) / len(audio))
-            if rms < SILENCE_RMS_THRESHOLD:
-                logger.info(f"Audio too quiet (RMS={rms:.6f}), likely silence")
-                self.notify("No speech detected")
-                return
-
-            self.notify("Transcribing...")
-            text = self.transcriber.transcribe(audio)
-
-            if not text or not text.strip('. \t\n'):
-                logger.info("No speech detected in transcription output")
-                self.notify("No speech detected")
-                return
-
-            logger.info(f"Output: '{text}'")
-            self.output_text(text)
-
-        except Exception as e:
-            logger.error(f"Transcription failed: {e}", exc_info=True)
-            self.notify(f"Transcription error: {e}", urgency="critical")
-        finally:
-            self.audio_frames = []
-            with self.lock:
-                self.processing = False
-
-    # ── Text output ────────────────────────────────────────────
-
-    def output_text(self, text):
-        """Copy text to clipboard and paste into focused window."""
-        # Copy to Windows clipboard via clip.exe
-        try:
-            subprocess.run(
-                ["clip.exe"],
-                input=text.encode("utf-16-le"),
-                check=True,
-                timeout=5,
-            )
-            logger.info("Copied to Windows clipboard")
-        except Exception as e:
-            logger.error(f"Clipboard copy failed: {e}")
-            return
-
-        # Beep signals paste is incoming; brief delay so user can focus target window
-        self._beep(440, 200)   # low beep = paste incoming
-        time.sleep(0.3)
-
-        # Paste via keyhook.exe SendInput (works in most apps including Windows Terminal).
-        # Falls back to PowerShell SendKeys if the hook isn't connected.
-        if self._hook_conn:
-            self._send_hook_cmd("PASTE")
-            logger.info("Pasted via keyboard hook")
-        else:
-            try:
-                subprocess.run(
-                    [
-                        "powershell.exe", "-NoProfile", "-Command",
-                        "Add-Type -AssemblyName System.Windows.Forms;"
-                        "[System.Windows.Forms.SendKeys]::SendWait('^v')",
-                    ],
-                    timeout=5,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                logger.info("Pasted via PowerShell (fallback)")
-            except Exception as e:
-                logger.error(f"Paste failed: {e}")
-                self.notify("Paste failed — text is in your clipboard")
-
-    # ── Windows keyboard hook ─────────────────────────────────
-
-    def _get_wsl_ip(self) -> str:
-        """Return the WSL2 VM's IP address as reachable from Windows in NAT mode.
-
-        In NAT mode, Windows can connect to WSL2 using the VM's eth0 IP.
-        Detected by opening a dummy UDP socket and reading the outbound address.
-        Falls back to 127.0.0.1 which works in mirrored networking mode.
-        """
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect(("8.8.8.8", 80))
-                return s.getsockname()[0]
-        except Exception:
-            return "127.0.0.1"
-
-    def _run_keyboard_listener(self):
-        """Capture hotkey via compiled C# keyboard hook over TCP.
-
-        Architecture: Python starts a TCP server, then launches keyhook.exe
-        via powershell.exe Start-Process. This runs keyhook.exe in the user's
-        interactive session (Session 1), which is required for WH_KEYBOARD_LL
-        to receive keyboard events. The IP of this WSL2 VM is passed so
-        keyhook.exe can connect back in NAT networking mode.
-        """
-        vk_code = VK_CODES.get(HOTKEY)
-        if vk_code is None:
-            logger.error(f"Unknown hotkey: '{HOTKEY}' — "
-                         f"valid options: {', '.join(VK_CODES.keys())}")
-            self.notify(f"Unknown hotkey: {HOTKEY}", urgency="critical")
-            return
-
-        # Find the compiled hook executable
-        exe_path = INSTALL_DIR / "keyhook.exe"
-        if not exe_path.exists():
-            logger.error("keyhook.exe not found — run ./install.sh first")
-            self.notify("keyhook.exe not found — reinstall required",
-                        urgency="critical")
-            return
-
-        # Copy to Windows temp to avoid UNC path trust restrictions.
-        # Executables on \\wsl.localhost\ are treated as "network zone" by
-        # Windows and may lose UIPI clearance needed for keyboard hooks.
-        try:
-            win_temp = subprocess.check_output(
-                ["powershell.exe", "-NoProfile", "-Command",
-                 "[System.IO.Path]::GetTempPath()"],
-                text=True, timeout=10,
-            ).strip().rstrip("\\")
-            wsl_temp = subprocess.check_output(
-                ["wslpath", "-u", win_temp], text=True,
-            ).strip()
-            dest = Path(wsl_temp) / "wispr_keyhook.exe"
-            shutil.copy2(exe_path, dest)
-            win_exe_path = subprocess.check_output(
-                ["wslpath", "-w", str(dest)], text=True,
-            ).strip()
-            logger.info(f"Copied keyhook.exe to {win_exe_path}")
-        except Exception as e:
-            logger.error(f"Could not copy keyhook.exe to Windows temp: {e}")
-            return
-
-        # Get WSL2's IP so keyhook.exe can connect back in NAT networking mode
-        wsl_ip = self._get_wsl_ip()
-        logger.info(f"WSL2 IP for hook callback: {wsl_ip}")
-
-        # Start TCP server for hook communication
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_sock.bind(('0.0.0.0', 0))
-        self._server_sock.listen(1)
-        port = self._server_sock.getsockname()[1]
-        self._server_sock.settimeout(30)
-        logger.info(f"Keyboard hook TCP server listening on port {port}")
-
-        # Launch keyhook.exe via PowerShell Start-Process. This runs the exe
-        # in the user's interactive session (Session 1), which is required for
-        # WH_KEYBOARD_LL to receive keyboard events. schtasks /Run would put
-        # it in Session 0 (service session) where the hook gets no input.
-        logger.info(f"Launching keyboard hook for {HOTKEY} "
-                    f"(VK=0x{vk_code:02X}) via Start-Process")
-        ps_cmd = (
-            f'Start-Process -FilePath "{win_exe_path}" '
-            f'-ArgumentList "{wsl_ip} {port} {vk_code}" '
-            f'-WindowStyle Hidden'
-        )
-        try:
-            subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive",
-                 "-Command", ps_cmd],
-                capture_output=True, timeout=15,
-            )
-        except Exception as e:
-            logger.error(f"Failed to launch keyboard hook: {e}")
-            self.notify("Keyboard hook launch failed — see logs",
-                        urgency="critical")
-            self._server_sock.close()
-            return
-
-        # Wait for the hook process to connect
-        try:
-            self._hook_conn, addr = self._server_sock.accept()
-            logger.info(f"Keyboard hook connected from {addr}")
-        except socket.timeout:
-            logger.error("Keyboard hook did not connect within 30s")
-            self.notify("Keyboard hook timeout — see logs", urgency="critical")
-            self._server_sock.close()
-            return
-        finally:
-            self._server_sock.close()
-            self._server_sock = None
-
-        # Read events from TCP connection
-        try:
-            reader = self._hook_conn.makefile('r')
-            first_line = reader.readline().strip()
-            if first_line == "HOOK_FAILED":
-                logger.error("Keyboard hook failed to install")
-                self.notify("Keyboard hook failed — see logs",
-                            urgency="critical")
-                return
-            if first_line != "HOOK_READY":
-                logger.error(f"Unexpected hook response: '{first_line}'")
-                self.notify("Keyboard hook error — see logs",
-                            urgency="critical")
-                return
-
-            logger.info("Windows keyboard hook active")
-
-            for line in reader:
-                if self._shutdown:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                if line == "KEY_DOWN":
-                    if not self._key_held:
-                        self._key_held = True
-                        self.start_recording()
-                elif line == "KEY_UP":
-                    if self._key_held:
-                        self._key_held = False
-                        t = threading.Thread(
-                            target=self.stop_recording_and_transcribe,
-                            daemon=False,
-                        )
-                        t.start()
-                        self._active_thread = t
-        except Exception as e:
-            if not self._shutdown:
-                logger.error(f"Keyboard hook read error: {e}")
-        finally:
-            self._stop_hook()
-
-    def _stop_hook(self):
-        # Send quit signal to the hook process
-        self._send_hook_cmd("QUIT")
-        if self._hook_conn:
-            try:
-                self._hook_conn.close()
-            except Exception:
-                pass
-            self._hook_conn = None
-        if self._server_sock:
-            try:
-                self._server_sock.close()
-            except Exception:
-                pass
-            self._server_sock = None
-
-    # ── Main loop ──────────────────────────────────────────────
-
-    def run(self):
-        self.setup_logging()
-        self.write_pid()
-        self.check_display()
-
+        faulthandler.enable()  # run.sh saves stderr, so native crashes leave a trace
         logger.info("=" * 50)
-        logger.info("Wispr Transcription starting")
-        logger.info(f"PID: {os.getpid()}")
+        logger.info(f"Wispr Transcription starting (PID {os.getpid()})")
 
-        if not self.check_microphone():
-            sys.exit(1)
-
+        # Restarting can't fix these, and EX_CONFIG tells run.sh not to try
+        if HOTKEY not in VK_CODES:
+            logger.error(f"Unknown HOTKEY {HOTKEY!r} in config.py. "
+                         f"Options: {', '.join(VK_CODES)}")
+            sys.exit(os.EX_CONFIG)
         if not OPENAI_API_KEY:
-            logger.error("OPENAI_API_KEY not set — export it in your shell")
-            self.notify("OPENAI_API_KEY not set", urgency="critical")
-            sys.exit(1)
+            logger.error("OPENAI_API_KEY is not set. Add it to .env.")
+            sys.exit(os.EX_CONFIG)
 
-        try:
-            self.transcriber.load_model()
-        except Exception as e:
-            logger.error(f"Failed to initialize OpenAI client: {e}", exc_info=True)
-            self.notify(f"OpenAI init failed: {e}", urgency="critical")
-            sys.exit(1)
+        self.transcriber.load_model()
 
-        self.notify(f"Ready! Hold {HOTKEY} to dictate.")
-        logger.info("Ready — listening for hotkey")
-
-        def shutdown(signum, frame):
-            logger.info("Shutting down...")
-            self._shutdown = True
-            self._stop_hook()
-
-        signal.signal(signal.SIGTERM, shutdown)
-        signal.signal(signal.SIGINT, shutdown)
-
-        self._run_keyboard_listener()
-
-        # Wait for any in-progress transcription to finish
-        if self._active_thread and self._active_thread.is_alive():
-            logger.info("Waiting for transcription to finish...")
-            self._active_thread.join(timeout=30)
-
-        self.hide_indicator()
-        self._close_stream()
-        logger.info("Shutdown complete")
+        for target in (self._transcribe_finished, self._heartbeat):
+            threading.Thread(target=target, daemon=True).start()
+        self._run_hook()
 
 
 if __name__ == "__main__":

@@ -13,18 +13,10 @@ if _env_file.exists():
             os.environ.setdefault(key.strip(), value)
 
 # Hotkey - hold to record, release to transcribe
-# Use key names from the list below.
-#   "Alt_R"        Right Alt (default)
-#   "Alt_L"        Left Alt
-#   "Control_R"    Right Control
-#   "Control_L"    Left Control
-#   "Scroll_Lock"  Scroll Lock
-#   "F12"          F12
-#   "F11"          F11
-#   "F10"          F10
+# Use any name from VK_CODES below. _L and _R are the left and right keys.
 HOTKEY = "Alt_R"
 
-# Windows virtual key codes (used by keyhook.ps1)
+# Windows virtual key codes (used by keyhook.exe)
 VK_CODES = {
     "Alt_R": 0xA5,
     "Alt_L": 0xA4,
@@ -41,12 +33,12 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 # Whisper settings
 WHISPER_LANGUAGE = "en"
+API_TIMEOUT_SECONDS = 60  # per attempt, with up to 2 retries
 
 # Audio settings
-SAMPLE_RATE = 16000  # 16kHz mono, optimal for Whisper
-CHANNELS = 1
+SAMPLE_RATE = 16000  # 16kHz, optimal for Whisper
 MIN_RECORDING_SECONDS = 0.5
-MAX_RECORDING_SECONDS = 300  # 5 minutes
+MAX_RECORDING_SECONDS = 300  # The mic closes after 5 minutes
 SILENCE_RMS_THRESHOLD = 0.001  # Below this RMS, audio is treated as silence
 
 # Filler words - always removed
@@ -63,6 +55,5 @@ CONTEXT_FILLERS = [
 # Paths
 DATA_DIR = Path.home() / ".local" / "share" / "wispr-transcription"
 LOG_FILE = DATA_DIR / "wispr.log"
-RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
-PID_FILE = RUNTIME_DIR / "wispr-transcription.pid"
+READY_FILE = DATA_DIR / "ready"  # Exists while the keyboard hook is connected
 INSTALL_DIR = Path(__file__).parent.resolve()

@@ -1,3 +1,4 @@
-openai
-sounddevice
-numpy
+# Capped below the next breaking release, so a reinstall can't pull in one
+openai>=3.51,<4
+sounddevice>=0.5.6,<0.6
+numpy>=2.5,<3

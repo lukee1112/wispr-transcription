@@ -1,29 +1,64 @@
 #!/bin/bash
-INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="$INSTALL_DIR/venv"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-PID_FILE="$RUNTIME_DIR/wispr-transcription.pid"
+# Start Wispr, or restart it if it's already running, then report whether it's working.
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
+INSTALL_DIR="$PWD"
+DATA_DIR="$HOME/.local/share/wispr-transcription"
+READY_TIMEOUT=60
+. ./interop.sh
 
-# Check if already running
-if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-    echo "Wispr Transcription is already running (PID: $(cat "$PID_FILE"))"
-    exit 0
+fail() {
+    echo
+    echo "PROBLEM: $1"
+    # Keep the window open long enough to read when started from a shortcut
+    [ -t 0 ] && read -rt 60 -p "Press Enter to close."
+    exit 1
+}
+
+supervisor_running() {
+    pgrep -u "$UID" -xf "/bin/bash $INSTALL_DIR/run\.sh" > /dev/null
+}
+
+[ -x venv/bin/python3 ] || fail "Wispr isn't installed yet. Run ./install.sh first."
+
+# Build before stopping anything, so a failed build leaves the running copy alone
+if [ keyhook.cs -nt keyhook.exe ]; then  # also true if keyhook.exe doesn't exist
+    ./build.sh || fail "The keyboard hook didn't build. Any running copy was left alone."
 fi
 
-# Ensure display is set (needed for xdotool, X11 key grab, indicator)
-if [ -z "${DISPLAY:-}" ]; then
-    export DISPLAY=:0
+./stop.sh
+
+# Run in a hidden WSL session of its own. Closing this window, Claude, or VS Code then
+# can't stop Wispr or cut it off from Windows, and the session keeps WSL running.
+distro="${WSL_DISTRO_NAME:+'-d','$WSL_DISTRO_NAME',}"
+if powershell.exe -NoProfile -NonInteractive -Command \
+        "Start-Process wsl.exe -WindowStyle Hidden -ArgumentList $distro'--exec','$INSTALL_DIR/run.sh'"; then
+    for _ in {1..40}; do
+        supervisor_running && break
+        sleep 0.25
+    done
+fi
+if ! supervisor_running; then
+    echo "Could not open a hidden WSL session, so running from this one instead."
+    setsid nohup "$INSTALL_DIR/run.sh" > /dev/null 2>&1 < /dev/null &
+    sleep 1
 fi
 
-# Activate venv and launch daemon
-source "$VENV_DIR/bin/activate"
-cd "$INSTALL_DIR"
+echo "Starting Wispr Transcription..."
+for ((i = 0; i < READY_TIMEOUT * 4; i++)); do
+    if [ -f "$DATA_DIR/ready" ]; then
+        echo "Wispr Transcription is ready"
+        exit 0
+    fi
+    supervisor_running || break
+    sleep 0.25
+done
 
-DISPLAY="$DISPLAY" \
-XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}" \
-DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
-PULSE_SERVER="${PULSE_SERVER:-unix:/mnt/wslg/PulseServer}" \
-nohup python3 wispr.py > /dev/null 2>&1 &
-
-echo "Wispr Transcription started (PID: $!)"
+echo
+echo "Recent log:"
+tail -n 8 "$DATA_DIR/wispr.log" 2> /dev/null
+tail -n 8 "$DATA_DIR/crash.log" 2> /dev/null
+if supervisor_running; then
+    fail "Wispr isn't ready after ${READY_TIMEOUT}s. It will keep trying in the background."
+else
+    fail "Wispr stopped while starting. The log above should say why."
+fi
