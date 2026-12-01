@@ -179,6 +179,8 @@ class WisprKeyHook {
     static StreamWriter _writer;
     static Sign _sign;
     static int _hotkey;
+    static readonly SoundPlayer _startSound = MakeChime(392.00, 523.25);  // rising, G4 to C5
+    static readonly SoundPlayer _doneSound = MakeChime(523.25, 392.00);   // falling, C5 to G4
 
     // Hook thread
     static readonly LowLevelKeyboardProc _proc = HookCallback;  // kept so it isn't collected
@@ -324,6 +326,60 @@ class WisprKeyHook {
         }
     }
 
+    // -- Sounds ------------------------------------------------------------
+
+    // A soft chime of two overlapping notes (in Hz), as a WAV file in memory. Windows'
+    // own "Windows Notify.wav" was too quiet to hear (it peaks at 4% of full volume).
+    static SoundPlayer MakeChime(double first, double second) {
+        const int RATE = 44100;
+        const int SAMPLES = RATE * 4 / 10;
+        const double VOLUME = 0.22;
+        var wav = new MemoryStream();
+        var writer = new BinaryWriter(wav);
+        writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+        writer.Write(36 + SAMPLES * 2);  // bytes after this
+        writer.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+        writer.Write(16);                // bytes of format details
+        writer.Write((short)1);          // uncompressed
+        writer.Write((short)1);          // mono
+        writer.Write(RATE);
+        writer.Write(RATE * 2);          // bytes per second
+        writer.Write((short)2);          // bytes per sample
+        writer.Write((short)16);         // bits per sample
+        writer.Write(Encoding.ASCII.GetBytes("data"));
+        writer.Write(SAMPLES * 2);
+        for (int i = 0; i < SAMPLES; i++) {
+            double t = (double)i / RATE;
+            double fade = 1 - (double)i / SAMPLES;  // ends in silence, so it can't click
+            double level = VOLUME * fade * (Note(first, t) + Note(second, t - 0.09));
+            writer.Write((short)(level * short.MaxValue));
+        }
+        wav.Position = 0;
+        var sound = new SoundPlayer(wav);
+        sound.Load();
+        return sound;
+    }
+
+    // One note: a quick fade in, then it dies away like a bell.
+    static double Note(double hz, double t) {
+        if (t < 0) return 0;
+        double angle = 2 * Math.PI * hz * t;
+        return Math.Min(t / 0.008, 1) * Math.Exp(-14 * t)
+            * (Math.Sin(angle) + 0.15 * Math.Sin(2 * angle));
+    }
+
+    // Uses its own thread, so slow audio can't hold up anything else. It needs PlaySync
+    // because Play returns early, and then the sound's memory could move while in use.
+    static void PlaySound(SoundPlayer sound) {
+        new Thread(() => {
+            try {
+                sound.PlaySync();
+            } catch (Exception e) {
+                Log("Could not play a sound: " + e.Message);
+            }
+        }) { IsBackground = true }.Start();
+    }
+
     // -- Commands from the daemon ------------------------------------------
 
     // Reader thread. ReceiveTimeout makes ReadLine fail if the daemon goes quiet, so a
@@ -360,9 +416,7 @@ class WisprKeyHook {
                     break;
                 case "RECORD_START":
                     _sign.ShowRecording();
-                    new SoundPlayer(Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                        @"Media\Windows Notify.wav")).Play();
+                    PlaySound(_startSound);
                     break;
                 case "RECORD_STOP":
                     _sign.HideRecording();
@@ -398,8 +452,7 @@ class WisprKeyHook {
         // Retry for up to 2s in case another app is using the clipboard
         Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, text), true, 20, 100);
 
-        // Signals that the paste is coming, and leaves a moment to focus the right window
-        try { Console.Beep(440, 200); } catch (Exception) {}
+        Thread.Sleep(200);  // leaves a moment to focus the right window
 
         var keys = new[] {
             MakeKey(VK_CONTROL, false), MakeKey(VK_V, false),
@@ -407,6 +460,7 @@ class WisprKeyHook {
         };
         uint sent = SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(INPUT)));
         if (sent != keys.Length) throw new Win32Exception(Marshal.GetLastWin32Error());
+        PlaySound(_doneSound);
         Log("Pasted " + text.Length + " characters");
     }
 

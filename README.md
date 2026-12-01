@@ -69,7 +69,7 @@ problems, `./smoke_test.sh` checks each part and suggests fixes.
 |---|---|
 | `wispr.py` | Daemon: recording, transcription, keeping the hook running |
 | `hook.py` | Launches `keyhook.exe` and talks to it |
-| `keyhook.cs` | Windows side: hotkey, REC sign, messages, clipboard, paste |
+| `keyhook.cs` | Windows side: hotkey, REC sign, sounds, messages, clipboard, paste |
 | `transcriber.py` | OpenAI transcription and filler-word removal |
 | `config.py` | Settings |
 | `run.sh` | Keeps the daemon running (launched by `start.sh`) |
