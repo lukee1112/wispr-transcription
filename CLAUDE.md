@@ -22,7 +22,7 @@ Voice dictation daemon for WSL2. Hold a hotkey → records mic → OpenAI API tr
 | WSL or the daemon dies | Disconnect, or no PING for 20s → `keyhook.exe` exits, so it can't keep swallowing the hotkey |
 | Key release missed (UAC prompt, locked PC) | Repeats stopping for 5s, or a session change, counts as a release. If another key interrupted the repeats, the next press discards the old recording, and `MAX_RECORDING_SECONDS` closes the mic |
 | Mic won't open after sleep or an audio restart | PortAudio is restarted, then one retry |
-| An audio call hangs | `exit_if_stuck` exits the daemon after 15s, with a traceback in `crash.log` → `run.sh` restarts it |
+| An audio call hangs | `exit_if_stuck` exits the daemon after 15s (60s while it starts up), with a traceback in `crash.log` → `run.sh` restarts it |
 | The daemon crashes | `run.sh` restarts it (2s delay, growing to 60s). The traceback goes to `crash.log` |
 | The terminal or app that started Wispr closes | Wispr has its own hidden WSL session |
 

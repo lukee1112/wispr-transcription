@@ -23,7 +23,6 @@ from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 
 import numpy as np
-import sounddevice as sd
 
 from config import (
     HOTKEY, VK_CODES, SAMPLE_RATE,
@@ -37,24 +36,32 @@ from transcriber import Transcriber
 
 logger = logging.getLogger("wispr")
 
-STUCK_SECONDS = 15        # opening or closing the mic normally takes well under 1s
-STABLE_SECONDS = 60       # a hook that lasts this long resets the relaunch delay
+STUCK_SECONDS = 15          # opening or closing the mic normally takes well under 1s
+STARTUP_STUCK_SECONDS = 60  # longer, so a busy PC can't cause endless restarts
+STABLE_SECONDS = 60         # a hook that lasts this long resets the relaunch delay
 MAX_RELAUNCH_DELAY = 30
+
+# A copy of stderr, because sounddevice hides the real one while it starts PortAudio
+CRASH_LOG = os.dup(2)
 
 
 @contextmanager
-def exit_if_stuck():
+def exit_if_stuck(seconds=None):
     """Exit if this takes too long, so that run.sh starts a new daemon.
 
     A hung audio call can't be interrupted. This saves a traceback to stderr (run.sh
     sends it to crash.log), and works even if the call is holding Python's global lock.
     Only one can be active at a time, so use it only on the main thread.
     """
-    faulthandler.dump_traceback_later(STUCK_SECONDS, exit=True)
+    faulthandler.dump_traceback_later(seconds or STUCK_SECONDS, exit=True, file=CRASH_LOG)
     try:
         yield
     finally:
         faulthandler.cancel_dump_traceback_later()
+
+
+with exit_if_stuck(STARTUP_STUCK_SECONDS):
+    import sounddevice as sd  # this starts PortAudio, which can hang
 
 
 class Recording:
@@ -70,12 +77,13 @@ class Recording:
         return self._stream is not None
 
     @exit_if_stuck()
-    def open(self):
+    def open(self, notify):
         try:
             self._open_stream()
         except sd.PortAudioError as e:
             # The audio server may have restarted, such as after the PC wakes from sleep
             logger.warning(f"Could not open the mic, reconnecting to audio: {e}")
+            notify("Microphone stuck. Reconnecting...")
             try:
                 sd._terminate()
             except sd.PortAudioError:
@@ -140,7 +148,7 @@ class WisprDaemon:
         self._discard_recording()
         recording = Recording()
         try:
-            recording.open()
+            recording.open(self.notify)
         except Exception as e:
             logger.error(f"Could not open the mic: {e}", exc_info=True)
             self.notify("Microphone unavailable")

@@ -5,6 +5,7 @@ Run with: venv/bin/python -m unittest discover tests
 import base64
 import gc
 import logging
+import os
 import re
 import socket
 import subprocess
@@ -144,7 +145,8 @@ class DaemonTest(unittest.TestCase):
         self.runner = threading.Thread(target=self.daemon._run_hook, daemon=True)
         self.runner.start()
         self.addCleanup(self.stop)
-        self.assertTrue(wait_for(self.ready.exists), "hook never became ready")
+        self.assertTrue(wait_for(lambda: self.ready.exists() and self.hooks),
+                        "hook never became ready")
         return self.hooks[-1]
 
     def stop(self):
@@ -292,6 +294,7 @@ class DaemonTest(unittest.TestCase):
         fake.send("KEY_DOWN")
         self.assert_soon(lambda: "RECORD_START" in fake.commands)
         wispr.sd._initialize.assert_called_once()
+        self.assertIn(("NOTIFY", "Microphone stuck. Reconnecting..."), fake.commands)
 
     def test_missing_mic_is_shown_and_recovers(self):
         fake = self.start()
@@ -328,6 +331,7 @@ class DaemonTest(unittest.TestCase):
         # Runs in another process, because it really does exit
         script = """
 import time
+from types import SimpleNamespace
 import wispr
 
 class HangingStream:
@@ -338,12 +342,14 @@ class HangingStream:
 
 wispr.STUCK_SECONDS = 0.5
 wispr.sd.InputStream = HangingStream
+wispr.sd._lib = SimpleNamespace(Pa_Terminate=lambda: 0, Pa_Initialize=lambda: time.sleep(30))
 daemon = wispr.WisprDaemon()
 daemon._start_recording()
 daemon._{action}_recording()
 """
         for name, start, action in [
             ("opening the mic", "time.sleep(30)", "finish"),
+            ("restarting audio", "raise wispr.sd.PortAudioError('stuck')", "finish"),
             ("KEY_UP", "pass", "finish"),
             ("losing the hook", "pass", "discard"),
         ]:
@@ -354,6 +360,26 @@ daemon._{action}_recording()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Timeout", result.stderr)
                 self.assertIn("_recording", result.stderr)
+
+    def test_hung_audio_at_startup_exits_with_a_traceback(self):
+        # Importing sounddevice starts PortAudio, with stderr hidden
+        script = """
+import faulthandler
+real = faulthandler.dump_traceback_later
+faulthandler.dump_traceback_later = lambda seconds, **kwargs: real(0.5, **kwargs)
+import wispr
+"""
+        folder = self.enterContext(TemporaryDirectory())
+        Path(folder, "sounddevice.py").write_text(
+            "import os, time\n"
+            "os.dup2(os.open(os.devnull, os.O_WRONLY), 2)\n"
+            "time.sleep(10)\n")
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=ROOT, timeout=30,
+            env={**os.environ, "PYTHONPATH": folder}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Timeout", result.stderr)
+        self.assertIn("sounddevice.py", result.stderr)
 
 
 class CleanTextTest(unittest.TestCase):
